@@ -79,6 +79,7 @@ pub use crate::{
 	remote_progress::{RemoteProgress, RemoteProgressState},
 	revlog::{AsyncLog, FetchStatus},
 	status::{AsyncStatus, StatusParams},
+	sync::optimistic_staging::OptimisticStaging,
 	sync::{
 		diff::{DiffLine, DiffLineType, FileDiff},
 		remotes::push::PushType,

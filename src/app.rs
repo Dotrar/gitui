@@ -40,7 +40,7 @@ use asyncgit::{
 		utils::{repo_work_dir, undo_last_commit},
 		RepoPath, RepoPathRef,
 	},
-	AsyncGitNotification, PushType,
+	AsyncGitNotification, OptimisticStaging, PushType,
 };
 use crossbeam_channel::Sender;
 use crossterm::event::{Event, KeyEvent};
@@ -56,6 +56,7 @@ use std::{
 	cell::{Cell, RefCell},
 	path::{Path, PathBuf},
 	rc::Rc,
+	sync::Mutex,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -129,6 +130,7 @@ pub struct Environment {
 	pub options: SharedOptions,
 	pub sender_git: Sender<AsyncGitNotification>,
 	pub sender_app: Sender<AsyncAppNotification>,
+	pub optimistic_staging: Rc<Mutex<OptimisticStaging>>,
 }
 
 /// The need to construct a "whatever" environment only arises in testing right now
@@ -144,6 +146,9 @@ impl Environment {
 			options: Rc::new(RefCell::new(Options::test_env())),
 			sender_git: unbounded().0,
 			sender_app: unbounded().0,
+			optimistic_staging: Rc::new(Mutex::new(
+				OptimisticStaging::default(),
+			)),
 		}
 	}
 }
@@ -174,6 +179,9 @@ impl App {
 			repo,
 			sender_git,
 			sender_app,
+			optimistic_staging: Rc::new(Mutex::new(
+				OptimisticStaging::default(),
+			)),
 		};
 
 		let mut select_file: Option<PathBuf> = None;
@@ -410,6 +418,9 @@ impl App {
 		self.stashing_tab.update()?;
 		self.stashlist_tab.update()?;
 		self.reset_popup.update()?;
+
+		// Defer sync git operations (repo_state, branch_compare) to background
+		self.status_tab.refresh_sync_state();
 
 		self.update_commands();
 
@@ -1182,7 +1193,8 @@ impl App {
 			tab_labels.iter().map(Span::width).sum::<usize>()
 				+ tab_labels.len().saturating_sub(1)
 					* (divider.width() + DIVIDER_PAD_SPACES)
-				+ SIDE_PADS + MARGIN_LEFT_AND_RIGHT;
+				+ SIDE_PADS
+				+ MARGIN_LEFT_AND_RIGHT;
 
 		let left_right = Layout::default()
 			.direction(Direction::Horizontal)

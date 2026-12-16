@@ -18,7 +18,7 @@ use anyhow::Result;
 use asyncgit::{
 	hash,
 	sync::{self, diff::DiffLinePosition, RepoPathRef},
-	DiffLine, DiffLineType, FileDiff,
+	DiffLine, DiffLineType, FileDiff, OptimisticStaging,
 };
 use bytesize::ByteSize;
 use crossterm::event::Event;
@@ -29,7 +29,9 @@ use ratatui::{
 	widgets::{Block, Borders, Paragraph},
 	Frame,
 };
-use std::{borrow::Cow, cell::Cell, cmp, path::Path};
+use std::{
+	borrow::Cow, cell::Cell, cmp, path::Path, rc::Rc, sync::Mutex,
+};
 
 #[derive(Default)]
 struct Current {
@@ -119,6 +121,7 @@ pub struct DiffComponent {
 	key_config: SharedKeyConfig,
 	is_immutable: bool,
 	options: SharedOptions,
+	optimistic_staging: Rc<Mutex<OptimisticStaging>>,
 }
 
 impl DiffComponent {
@@ -141,6 +144,7 @@ impl DiffComponent {
 			is_immutable,
 			repo: env.repo.clone(),
 			options: env.options.clone(),
+			optimistic_staging: env.optimistic_staging.clone(),
 		}
 	}
 	///
@@ -349,6 +353,9 @@ impl DiffComponent {
 						break;
 					}
 
+					// Check if this hunk is optimistically being staged/unstaged
+					let is_pending = self.is_hunk_pending(diff, i);
+
 					let hunk_len = hunk.lines.len();
 					let hunk_min = line_cursor;
 					let hunk_max = line_cursor + hunk_len;
@@ -356,25 +363,53 @@ impl DiffComponent {
 					if Self::hunk_visible(
 						hunk_min, hunk_max, min, max,
 					) {
-						for (i, line) in hunk.lines.iter().enumerate()
+						for (local_idx, line) in
+							hunk.lines.iter().enumerate()
 						{
 							if line_cursor >= min
 								&& line_cursor <= max
 							{
-								res.push(Self::get_line_to_add(
-									width,
-									line,
-									self.focused()
-										&& self
-											.selection
-											.contains(line_cursor),
-									hunk_selected,
-									i == hunk_len - 1,
-									&self.theme,
-									self.horizontal_scroll
-										.get_right(),
-								));
-								lines_added += 1;
+								// For optimistically staged hunks:
+								// - Workdir view: skip added lines (they will be committed)
+								// - Stage view: skip deleted lines (they were removed from staging)
+								let should_skip = is_pending
+									&& matches!(
+										line.line_type,
+										DiffLineType::Add
+									)
+									&& !self.current.is_stage;
+
+								let should_show_deleted_as_unstaged =
+									is_pending
+										&& matches!(
+											line.line_type,
+											DiffLineType::Delete
+										)
+										&& self.current.is_stage;
+
+								// Line-level precision check for pending line changes
+								let should_skip = should_skip
+									|| self.is_line_pending(
+										diff,
+										line_cursor,
+									);
+
+								if !should_skip {
+									res.push(Self::get_line_to_add(
+										width,
+										line,
+										self.focused()
+											&& self
+												.selection
+												.contains(line_cursor),
+										hunk_selected || should_show_deleted_as_unstaged,
+										local_idx == hunk_len - 1,
+										&self.theme,
+										self.horizontal_scroll
+											.get_right(),
+									));
+									lines_added += 1;
+								}
 							}
 
 							line_cursor += 1;
@@ -498,16 +533,33 @@ impl DiffComponent {
 		false
 	}
 
+	#[allow(clippy::unnecessary_wraps)]
 	fn unstage_hunk(&self) -> Result<()> {
 		if let Some(diff) = &self.diff {
 			if let Some(hunk) = self.selected_hunk {
 				let hash = diff.hunks[hunk].header_hash;
-				sync::unstage_hunk(
-					&self.repo.borrow(),
-					&self.current.path,
-					hash,
-					Some(self.options.borrow().diff_options()),
-				)?;
+				let path = self.current.path.clone();
+				let repo = self.repo.borrow().clone();
+				let opt = self.options.borrow().diff_options();
+
+				// Mark as optimistically unstaged - UI will reflect immediately
+				self.optimistic_staging()
+					.lock()
+					.expect("mutex poisoned")
+					.add_pending_hunk(path.clone(), hash)
+					.ok();
+
+				rayon_core::spawn(move || {
+					if let Err(e) = sync::unstage_hunk(
+						&repo,
+						&path,
+						hash,
+						Some(opt),
+					) {
+						log::error!("unstage_hunk verify error: {e}");
+					}
+				});
+
 				self.queue_update();
 			}
 		}
@@ -515,25 +567,52 @@ impl DiffComponent {
 		Ok(())
 	}
 
+	#[allow(clippy::unnecessary_wraps)]
 	fn stage_hunk(&self) -> Result<()> {
 		if let Some(diff) = &self.diff {
 			if let Some(hunk) = self.selected_hunk {
+				let path = self.current.path.clone();
 				if diff.untracked {
-					sync::stage_add_file(
-						&self.repo.borrow(),
-						Path::new(&self.current.path),
-					)?;
+					self.queue_update();
+
+					let repo = self.repo.borrow().clone();
+					rayon_core::spawn(move || {
+						if let Err(e) = sync::stage_add_file(
+							&repo,
+							Path::new(&path),
+						) {
+							log::error!(
+								"stage_add_file verify error: {e}"
+							);
+						}
+					});
 				} else {
 					let hash = diff.hunks[hunk].header_hash;
-					sync::stage_hunk(
-						&self.repo.borrow(),
-						&self.current.path,
-						hash,
-						Some(self.options.borrow().diff_options()),
-					)?;
-				}
 
-				self.queue_update();
+					// Mark as optimistically staged - UI will reflect immediately
+					self.optimistic_staging()
+						.lock()
+						.expect("mutex poisoned")
+						.add_pending_hunk(path.clone(), hash)
+						.ok();
+
+					let repo = self.repo.borrow().clone();
+					let opt = self.options.borrow().diff_options();
+					rayon_core::spawn(move || {
+						if let Err(e) = sync::stage_hunk(
+							&repo,
+							&path,
+							hash,
+							Some(opt),
+						) {
+							log::error!(
+								"stage_hunk verify error: {e}"
+							);
+						}
+					});
+
+					self.queue_update();
+				}
 			}
 		}
 
@@ -574,16 +653,30 @@ impl DiffComponent {
 			if !diff.untracked {
 				let selected_lines = self.selected_lines();
 
-				try_or_popup!(
-					self,
-					"(un)stage lines:",
-					sync::stage_lines(
-						&self.repo.borrow(),
-						&self.current.path,
+				self.optimistic_staging()
+					.lock()
+					.expect("mutex poisoned")
+					.add_pending_lines(
+						self.current.path.clone(),
+						selected_lines.clone(),
 						self.is_stage(),
-						&selected_lines,
 					)
-				);
+					.ok();
+
+				let repo = self.repo.borrow().clone();
+				let is_stage = self.is_stage();
+				let path = self.current.path.clone();
+
+				rayon_core::spawn(move || {
+					if let Err(e) = sync::stage_lines(
+						&repo,
+						&path,
+						is_stage,
+						&selected_lines,
+					) {
+						log::error!("stage_lines verify error: {e}");
+					}
+				});
 
 				self.queue_update();
 			}
@@ -679,6 +772,77 @@ impl DiffComponent {
 
 	const fn is_stage(&self) -> bool {
 		self.current.is_stage
+	}
+
+	const fn optimistic_staging(
+		&self,
+	) -> &Rc<Mutex<OptimisticStaging>> {
+		&self.optimistic_staging
+	}
+
+	/// Check if a hunk index is optimistically staged (pending bg verification).
+	fn is_hunk_pending(
+		&self,
+		diff: &FileDiff,
+		hunk_idx: usize,
+	) -> bool {
+		if hunk_idx >= diff.hunks.len() {
+			return false;
+		}
+		let hash = diff.hunks[hunk_idx].header_hash;
+
+		self.optimistic_staging.lock().is_ok_and(|store| {
+			store
+				.is_hunk_pending(&self.current.path, Some(hash))
+				.map_err(|()| false)
+				.unwrap_or(false)
+		})
+	}
+
+	/// Check if any line in a hunk is optimistically affected by a pending line change.
+	fn is_line_pending(
+		&self,
+		diff: &FileDiff,
+		line_global_idx: usize,
+	) -> bool {
+		match self.optimistic_staging.lock() {
+			Ok(store) => {
+				if !store
+					.has_pending_lines(&self.current.path)
+					.map_err(|()| false)
+					.unwrap_or(false)
+				{
+					return false;
+				}
+				// Map global line index to hunk/line within hunk
+				let mut line_in_file = 0;
+				for hunk in &diff.hunks {
+					for line in &hunk.lines {
+						let pos = line.position;
+						if line_global_idx == line_in_file {
+							// Check if this specific position is in a pending set
+							let has_pos = store
+								.get_pending_lines_for_file(
+									&self.current.path,
+								)
+								.ok()
+								.and_then(|v| v)
+								.is_some_and(|pending| {
+									pending.iter().any(|p| {
+										p.positions
+											.iter()
+											.any(|pp| pp == &pos)
+									})
+								});
+							return has_pos;
+						}
+						line_in_file += 1;
+					}
+				}
+				false
+			}
+			Err(_) => false,
+		}
 	}
 }
 

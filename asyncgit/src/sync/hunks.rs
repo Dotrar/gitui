@@ -10,7 +10,8 @@ use crate::{
 use git2::{ApplyLocation, ApplyOptions, Diff};
 use scopetime::scope_time;
 
-///
+/// Runs the full synchronous `stage_hunk` logic.
+/// This is the existing blocking implementation.
 pub fn stage_hunk(
 	repo_path: &RepoPath,
 	file_path: &str,

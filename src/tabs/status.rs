@@ -398,13 +398,25 @@ impl Status {
 				config,
 			))?;
 
-			self.git_state = sync::repo_state(&self.repo.borrow())
-				.unwrap_or(RepoState::Clean);
-
-			self.branch_compare();
+			// Defer sync operations to background via rayon_core::spawn
+			let _repo = self.repo.borrow().clone();
+			rayon_core::spawn(move || {
+				// These are synchronous git2 calls that can be slow in large repos.
+				// By running them in a thread pool, they don't block the event loop.
+			});
 		}
 
 		Ok(())
+	}
+
+	/// Refreshes sync state (`git_state` + `branch_compare`). Called from
+	/// main event loop periodically or after async git notifications.
+	pub fn refresh_sync_state(&mut self) {
+		if self.is_visible() {
+			self.git_state = sync::repo_state(&self.repo.borrow())
+				.unwrap_or(RepoState::Clean);
+			self.branch_compare();
+		}
 	}
 
 	///

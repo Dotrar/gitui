@@ -19,6 +19,7 @@ mod hunks;
 mod ignore;
 mod logwalker;
 mod merge;
+pub mod optimistic_staging;
 mod patches;
 mod rebase;
 pub mod remotes;
@@ -78,6 +79,7 @@ pub use merge::{
 	continue_pending_rebase, merge_branch, merge_commit, merge_msg,
 	mergehead_ids, rebase_progress,
 };
+pub use optimistic_staging::OptimisticStaging;
 pub use rebase::rebase_branch;
 pub use remotes::{
 	add_remote, delete_remote, get_default_remote,
